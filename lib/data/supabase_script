@@ -1,0 +1,137 @@
+-- Esquema de referencia Mi Banco (Supabase / PostgreSQL)
+-- Usado por la app móvil de Fuerza de Ventas
+
+-- solicitudes_credito
+-- Campos relevantes para M5/M10:
+--   id uuid PK
+--   numero_expediente text
+--   asesor_id uuid FK -> asesores
+--   cliente_id uuid FK -> clientes
+--   monto_solicitado numeric
+--   plazo_meses int
+--   destino_credito text
+--   tipo_garantia text CHECK (tipo_garantia IN ('sin_garantia','hipotecaria','vehicular'))
+--   estado text  -- borrador | enviado | recibido_comite | en_evaluacion | aprobado | rechazado | ...
+--   firma_cliente_base64 text
+
+CREATE TABLE IF NOT EXISTS solicitudes_credito (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  numero_expediente text NOT NULL,
+  asesor_id uuid NOT NULL REFERENCES asesores(id),
+  cliente_id uuid NOT NULL REFERENCES clientes(id),
+  tipo_negocio text,
+  nombre_negocio text,
+  antiguedad_negocio_meses int,
+  ingresos_estimados numeric,
+  gastos_mensuales numeric,
+  monto_solicitado numeric NOT NULL,
+  plazo_meses int NOT NULL,
+  destino_credito text,
+  tipo_garantia text DEFAULT 'sin_garantia',
+  cuota_estimada numeric,
+  tea_referencial numeric,
+  estado text DEFAULT 'borrador',
+  firma_cliente_base64 text,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+ALTER TABLE solicitudes_credito
+  ADD COLUMN IF NOT EXISTS tipo_garantia text DEFAULT 'sin_garantia';
+
+-- solicitudes_documento (una fila por tipo de foto)
+CREATE TABLE IF NOT EXISTS solicitudes_documento (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  solicitud_id uuid NOT NULL REFERENCES solicitudes_credito(id) ON DELETE CASCADE,
+  tipo_documento text NOT NULL,
+  nombre_archivo text,
+  storage_url text NOT NULL,
+  tamanio_kb int,
+  created_at timestamptz DEFAULT now(),
+  UNIQUE (solicitud_id, tipo_documento)
+);
+
+-- Tipos de documento: dni_anverso, dni_reverso, foto_negocio, foto_asesor_cliente, ruc, recibo_servicios, contrato_arriendo
+
+-- consultas_buro
+CREATE TABLE IF NOT EXISTS consultas_buro (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  cliente_id uuid REFERENCES clientes(id),
+  solicitud_id uuid REFERENCES solicitudes_credito(id),
+  dni text,
+  calificacion_sbs text,
+  numero_entidades_deuda int,
+  deuda_total numeric,
+  mayor_deuda_individual numeric,
+  dias_mayor_mora int,
+  en_lista_negra boolean DEFAULT false,
+  motivo_lista_negra text,
+  autorizacion_texto text,
+  firma_autorizacion_base64 text,
+  firma_timestamp timestamptz,
+  resultado_interpretacion text,
+  resultado_json jsonb,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+-- creditos_preaprobados
+CREATE TABLE IF NOT EXISTS creditos_preaprobados (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  cliente_id uuid NOT NULL REFERENCES clientes(id),
+  asesor_id uuid REFERENCES asesores(id),
+  monto_maximo numeric,
+  plazo_sugerido_meses int,
+  tea_referencial numeric,
+  score_confianza int,
+  vigente boolean DEFAULT true,
+  fecha_calculo date,
+  fecha_vencimiento date
+);
+
+-- cronograma_pagos
+CREATE TABLE IF NOT EXISTS cronograma_pagos (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  cod_cuenta_credito text NOT NULL,
+  nro_cuota int,
+  monto_cuota numeric,
+  estado_cuota text, -- pagada | vencida | pendiente
+  fecha_vencimiento date,
+  fecha_pago date
+);
+
+-- notificaciones
+CREATE TABLE IF NOT EXISTS notificaciones (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  asesor_id uuid NOT NULL REFERENCES asesores(id),
+  titulo text NOT NULL,
+  cuerpo text NOT NULL,
+  tipo text DEFAULT 'solicitud_estado',
+  leida boolean DEFAULT false,
+  created_at timestamptz DEFAULT now()
+);
+
+-- Trigger: insertar notificación al cambiar estado de solicitud (desde web o app)
+CREATE OR REPLACE FUNCTION fn_notificar_cambio_estado_solicitud()
+RETURNS trigger AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' AND OLD.estado IS DISTINCT FROM NEW.estado THEN
+    INSERT INTO notificaciones (asesor_id, titulo, cuerpo, tipo, leida)
+    VALUES (
+      NEW.asesor_id,
+      'Cambio de estado de solicitud',
+      'La solicitud ' || COALESCE(NEW.numero_expediente, '') ||
+        ' cambió de ' || COALESCE(OLD.estado, '') || ' a ' || COALESCE(NEW.estado, '') || '.',
+      'solicitud_estado',
+      false
+    );
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_notificar_estado_solicitud ON solicitudes_credito;
+CREATE TRIGGER trg_notificar_estado_solicitud
+  AFTER UPDATE OF estado ON solicitudes_credito
+  FOR EACH ROW
+  EXECUTE FUNCTION fn_notificar_cambio_estado_solicitud();
